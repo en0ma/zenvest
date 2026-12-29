@@ -10,6 +10,10 @@ export async function processStrategyShutdowns(){
  for(const strategy of strategies){
   const result=await prisma.$transaction(async tx=>{
    await tx.$queryRaw`SELECT id FROM "strategies" WHERE id = ${strategy.id} FOR UPDATE`;
+   const demoOutstanding=await tx.botTradeIntent.count({where:{strategyId:strategy.id,OR:[
+    {status:{in:["SUBMITTING","REVIEW"]}},{status:"DEMO_ACKNOWLEDGED",venueFilledHundredths:{gt:0n}}
+   ]}});
+   if(demoOutstanding)return "WAITING_FOR_DEMO_RECONCILIATION";
    const activeTrades=await tx.strategyTrade.count({where:{strategyId:strategy.id,
     OR:[{status:{in:["AWAITING_ALLOCATION","TRADING","ERROR"]}},{status:"SETTLED",isPnlCalculated:false}]}});
    if(activeTrades)return "WAITING_FOR_TRADE_SETTLEMENT";

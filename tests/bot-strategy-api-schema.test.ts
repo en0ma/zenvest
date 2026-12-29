@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {strategyConfiguration,eventTradeInput,canRecordBotTrade,canonicalEventSide,allocationMicros} from "../src/lib/bot-strategy-api-schema.ts";
+import {strategyConfiguration,eventTradeInput,pricedEventTradeInput,canRecordBotTrade,canonicalEventSide,allocationMicros} from "../src/lib/bot-strategy-api-schema.ts";
 test("v1 creates only Kalshi event strategies with valid USDC allocation bounds, no side",()=>{
  const valid={market_type:"event",venue:"kalshi",asset:"BTC-15min",min_allocation:"10.5",max_allocation:"5000"};
  assert.equal(strategyConfiguration.safeParse(valid).success,true);
@@ -39,4 +39,12 @@ test("only configured TRADING strategies admit unexecuted intents",()=>{
  assert.equal(canRecordBotTrade("TRADING","SPOT","kalshi","BTC-15min"),false);
  assert.equal(canRecordBotTrade("TRADING","PREDICTION",null,"BTC-15min"),false);
  assert.equal(canRecordBotTrade("TRADING","PREDICTION","kalshi",null),false);
+});
+
+test("execution limit price uses exact decimal strings; legacy intake remains unexecuted",()=>{
+ const request={order_type:"buy",trade_size:5,event_id:"BTC-15min-123",side:"yes"};
+ assert.equal(pricedEventTradeInput.safeParse(request).success,true);
+ assert.equal(pricedEventTradeInput.safeParse({...request,limit_price:"0.5600"}).success,true);
+ for(const limit_price of ["0.0000","1.0000","0.12345",0.5,"1e-1","-0.1"])assert.equal(pricedEventTradeInput.safeParse({...request,limit_price}).success,false);
+ assert.equal(eventTradeInput.safeParse({...request,limit_price:"0.5000"}).success,false);
 });

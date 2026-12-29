@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {registerHooks} from "node:module";
+import {createHash,generateKeyPairSync} from "node:crypto";
 import {PrismaClient} from "@prisma/client";
 const here=new URL(".",import.meta.url);
 registerHooks({resolve(specifier,context,nextResolve){
@@ -213,6 +214,77 @@ try{
  await db.strategy.update({where:{id:strategyId},data:{status:"TRADING",isActive:true,isPublic:true}});
  const tradingAlloc=await allocations.GET(req("/api/v1/strategies/"+strategyId+"/allocations",null,raw,"GET"),strategyCtx(strategyId));
  assert.equal((await tradingAlloc.json()).accepts_new_allocations,true);
+ // The synchronous execution path is deliberately demo-only and uses generated test credentials.
+ const envNames=["VERCEL_ENV","KALSHI_API_KEY_ID","KALSHI_PRIVATE_KEY_PATH"];
+ const savedEnv=Object.fromEntries(envNames.map(name=>[name,process.env[name]]));
+ const priorFetch=globalThis.fetch;
+ try{
+  process.env.VERCEL_ENV="preview";
+  process.env.KALSHI_API_KEY_ID="ci-demo-key";
+  process.env.KALSHI_PRIVATE_KEY_PATH=generateKeyPairSync("ed25519").privateKey.export({type:"pkcs8",format:"pem"}).toString();
+  const priced=(key,changes={})=>req("/api/v1/strategies/"+strategyId+"/trade",{
+   order_type:"buy",trade_size:5,event_id:"BTC-15min-123",side:"yes",limit_price:"0.5600",...changes
+  },raw,"POST",{"idempotency-key":key});
+  let sends=0,fail=false;
+  globalThis.fetch=async(url,init)=>{
+   sends++;
+   assert.equal(String(url),"https://external-api.demo.kalshi.co/trade-api/v2/portfolio/events/orders");
+   assert.equal(init.method,"POST");
+   const payload=JSON.parse(init.body);
+   assert.equal(payload.subaccount,1);
+   assert.ok(payload.client_order_id);
+   assert.equal(new Headers(init.headers).get("KALSHI-ACCESS-KEY"),"ci-demo-key");
+   // The submission and hold must be durable BEFORE the HTTP request.
+   const claimed=await db.botTradeIntent.findUniqueOrThrow({where:{clientOrderId:payload.client_order_id}});
+   assert.equal(claimed.status,"SUBMITTING");
+   assert.ok(claimed.reservedUsdMicros>0n);
+   if(fail)throw Error("uncertain transport");
+   return Response.json({order_id:"ci-demo-order-"+sends,client_order_id:payload.client_order_id,
+    fill_count:payload.reduce_only?"2.00":"2.50",remaining_count:"0.00",average_fill_price:"0.5600",
+    average_fee_paid:"0.0100",ts_ms:Date.now()},{status:201});
+  };
+  const blocked=await trade.POST(priced("demo-no-binding"),strategyCtx(strategyId));
+  assert.equal(blocked.status,202);assert.equal((await blocked.json()).execution_blocker,"DEMO_BINDING_NOT_READY");
+  assert.equal(sends,0);
+  await db.strategy.update({where:{id:strategyId},data:{venueVerifiedAt:new Date(),custodyVerifiedAt:new Date(),
+   kalshiWalletAddress:"ci-demo-venue",blockRadarAddress:"ci-demo-custody",blockRadarAddressId:"ci-demo-custody-id"}});
+  await db.botKalshiDemoBinding.create({data:{strategyId,subaccount:1,
+   apiKeyIdHash:createHash("sha256").update("ci-demo-key").digest("hex"),eventTag:"BTC-15min",marketTicker:"BTC-15min-123",
+   marketClosesAt:new Date(Date.now()+600000),verifiedAt:new Date(),collateralUsdMicros:20_000_000n,
+   maxOrderUsdMicros:5_000_000n,feeReservePerContractUsdMicros:100_000n}});
+  const demoAlloc=await allocations.GET(req("/api/v1/strategies/"+strategyId+"/allocations",null,raw,"GET"),strategyCtx(strategyId));
+  assert.equal((await demoAlloc.json()).accepts_new_allocations,false);
+  process.env.VERCEL_ENV="production";
+  const prod=await trade.POST(priced("demo-production-denied"),strategyCtx(strategyId));
+  assert.equal(prod.status,202);assert.equal((await prod.json()).execution_blocker,"LIVE_EXECUTION_NOT_ENABLED");
+  assert.equal(sends,0);
+  process.env.VERCEL_ENV="preview";
+  const first=await trade.POST(priced("demo-buy-0001"),strategyCtx(strategyId));
+  assert.equal(first.status,200);
+  const ack=await first.json();
+  assert.equal(ack.status,"DEMO_ACKNOWLEDGED");assert.equal(ack.executed,false);assert.equal(ack.demo_executed,true);
+  assert.equal(ack.demo_order.fillCount,"2.50");assert.equal(sends,1);
+  const repeat=await trade.POST(priced("demo-buy-0001",{side:"up",limit_price:"0.56"}),strategyCtx(strategyId));
+  assert.equal(repeat.status,200);assert.equal((await repeat.json()).duplicate,true);assert.equal(sends,1);
+  assert.equal((await trade.POST(priced("demo-buy-0001",{limit_price:"0.5700"}),strategyCtx(strategyId))).status,409);
+  const oversell=await trade.POST(priced("demo-oversell-0001",{order_type:"sell"}),strategyCtx(strategyId));
+  assert.equal((await oversell.json()).execution_blocker,"DEMO_INVENTORY_LIMIT");assert.equal(sends,1);
+  const sold=await trade.POST(priced("demo-sell-0001",{order_type:"sell",trade_size:2}),strategyCtx(strategyId));
+  assert.equal(sold.status,200);assert.equal(sends,2);
+  fail=true;
+  const uncertain=await trade.POST(priced("demo-uncertain-0001"),strategyCtx(strategyId));
+  assert.equal(uncertain.status,202);assert.equal((await uncertain.json()).status,"REVIEW");assert.equal(sends,3);
+  const retry=await trade.POST(priced("demo-uncertain-0001"),strategyCtx(strategyId));
+  assert.equal((await retry.json()).reconciliation_required,true);assert.equal(sends,3);
+  const blockedNext=await trade.POST(priced("demo-blocked-0001"),strategyCtx(strategyId));
+  assert.equal((await blockedNext.json()).execution_blocker,"DEMO_RECONCILIATION_REQUIRED");
+  assert.equal(sends,3);
+  assert.equal(await db.strategyTrade.count({where:{strategyId}}),0,"demo never creates live trades or P&L");
+ }finally{
+  globalThis.fetch=priorFetch;
+  for(const name of envNames){if(savedEnv[name]===undefined)delete process.env[name];else process.env[name]=savedEnv[name];}
+ }
+
  await db.strategy.update({where:{id:strategyId},data:{status:"SHUTTING_DOWN",isActive:false,isPublic:false}});
  assert.equal((await trade.POST(tradeRequest(strategyId,"no","shutdown-trade-0001"),strategyCtx(strategyId))).status,409);
  let throttled=false;
@@ -262,7 +334,7 @@ try{
 
  assert.equal((await managerKey.DELETE(req("/api/bot-manager/keys/"+keyId,{},null,"DELETE"),keyCtx(keyId))).status,200);
  assert.equal((await strategies.GET(req("/api/v1/strategies",null,raw,"GET"))).status,401,"revoked key cannot access any strategy");
- assert.equal((await db.botTradeIntent.count({where:{strategyId}})),2,"unexecuted intents never become verified trades");
+ assert.equal((await db.botTradeIntent.count({where:{strategyId,limitPrice:null}})),2,"legacy unpriced intents persist without execution");
  console.log("Bot manager/v1 PostgreSQL route integration passed: API key lifecycle, ownership isolation, onboarding state, allocation bounds, canonical trade sides, idempotency and rate limiting");
 }finally{
  globalThis.fetch=nativeFetch;
@@ -274,6 +346,7 @@ try{
  await db.botTradeVerifiedCosts.deleteMany({where:{strategyTradeId:"ci_bot_monthly_verified_trade"}});
  await db.strategyTrade.deleteMany({where:{id:"ci_bot_monthly_verified_trade"}});
  await db.botTradeIntent.deleteMany({where:{bot:{ownerId:{in:[managerId,strangerId]}}}});
+ await db.botKalshiDemoBinding.deleteMany({where:{strategyId:{in:[strategyId,strangerStrategyId]}}});
  await db.botApiKey.deleteMany({where:{ownerId:managerId}});
  await db.bot.deleteMany({where:{ownerId:{in:[managerId,strangerId]}}});
  await db.strategy.deleteMany({where:{id:{in:[strategyId,strangerStrategyId]}}});

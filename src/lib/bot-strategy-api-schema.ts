@@ -34,3 +34,9 @@ export function canonicalEventSide(side:"up"|"down"|"yes"|"no"):"yes"|"no"{
 export function canRecordBotTrade(status:string,marketType:string,venue:string|null,eventTag:string|null){
  return status==="TRADING"&&marketType==="PREDICTION"&&venue==="kalshi"&&Boolean(eventTag);
 }
+
+/** Legacy unpriced intent intake is retained, but only an explicit outcome limit
+ * can be submitted to Kalshi. Sandbox input remains unchanged. */
+export const pricedEventTradeInput=eventTradeInput.extend({
+ limit_price:z.string().regex(/^0\.\d{1,4}$/).refine(value=>/[1-9]/.test(value),"Price must be above zero").optional()
+}).strict();

@@ -51,6 +51,8 @@ export async function POST(request:Request,{params}:Context){
     if(reasons.length&&(!parsed.data.override_admission||!parsed.data.override_reason))
       return "ADMISSION_NOT_MET:"+reasons.join(",");
     if(next==="TRADING"){
+      if(await tx.botKalshiDemoBinding.findUnique({where:{strategyId:id}})||
+       await tx.botTradeIntent.count({where:{strategyId:id,clientOrderId:{not:null}}}))return "DEMO_BINDING_PRESENT";
       // Admission override cannot bypass real custody, funding, or open sandbox
       // inventory. No automated allocation on a merely simulated wallet.
       if(!s.kalshiWalletAddress||!s.blockRadarAddress||!s.blockRadarAddressId)return "MISSING_WALLETS";
@@ -82,6 +84,7 @@ export async function POST(request:Request,{params}:Context){
   if(result==="NOT_FOUND")return Response.json({error:"Not a bot-owned strategy"},{status:404});
   if(result==="STRATEGY_UNCONFIGURED")return Response.json({error:"Strategy pubkey, venue, asset and sandbox fee policy must be configured"},{status:409});
   if(result.startsWith("ADMISSION_NOT_MET:"))return Response.json({error:result},{status:409});
+  if(result==="DEMO_BINDING_PRESENT")return Response.json({error:"Isolated demo strategy cannot be promoted for investor trading"},{status:409});
   if(result==="CAPACITY_NOT_READY")return Response.json({error:"Capacity and allocation limits are not ready"},{status:409});
   if(result==="UNSETTLED_SANDBOX_POSITIONS")return Response.json({error:"Resolve open virtual positions before live TRADING approval"},{status:409});
   if(result==="PROVIDER_VERIFICATION_PENDING")return Response.json({error:"Authenticated venue and custody verification required before TRADING"},{status:409});

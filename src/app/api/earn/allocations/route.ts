@@ -31,6 +31,9 @@ export async function POST(request: Request) {
       const strategy=await tx.strategy.findFirst({where:{id:strategyId,isActive:true,isPublic:true,status:"TRADING"},
        include:{bot:{select:{id:true}}}});
       if(!strategy||!strategy.kalshiWalletAddress||!/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(strategy.kalshiWalletAddress))return null;
+      // An isolated demo binding or prior demo submission must never receive investor funds.
+      if(strategy.bot&&(await tx.botKalshiDemoBinding.findUnique({where:{strategyId}})||
+       await tx.botTradeIntent.count({where:{strategyId,clientOrderId:{not:null}}})))return null;
       // Count outstanding requests against the strategy's advertised capacity.
       // Serializable isolation protects the concurrent capacity predicate.
       const outstanding=await tx.positionAllocation.aggregate({

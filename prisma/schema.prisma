@@ -111,6 +111,7 @@ model Strategy {
   positionEvents PositionAllocation[]
   trades StrategyTrade[]
   bot Bot?
+  botKalshiDemoBinding BotKalshiDemoBinding?
   sandboxAccount SandboxAccount?
   sandboxFills SandboxFill[]
   sandboxSettlements SandboxSettlement[]
@@ -766,6 +767,16 @@ model BotTradeIntent {
  eventId String @map("event_id") @db.VarChar(180)
  side String @db.VarChar(8)
  status String @default("RECEIVED_UNEXECUTED") @db.VarChar(32)
+ limitPrice String? @map("limit_price") @db.VarChar(6)
+ clientOrderId String? @unique @map("client_order_id") @db.VarChar(64)
+ venueOrderId String? @unique @map("venue_order_id") @db.VarChar(180)
+ demoSubaccount Int? @map("demo_subaccount")
+ demoApiKeyIdHash String? @map("demo_api_key_id_hash") @db.Char(64)
+ reservedUsdMicros BigInt @default(0) @map("reserved_usd_micros")
+ venueFilledHundredths BigInt? @map("venue_filled_hundredths")
+ venueReceipt Json? @map("venue_receipt")
+ submissionStartedAt DateTime? @map("submission_started_at")
+ submissionCompletedAt DateTime? @map("submission_completed_at")
  appliedManagerProfitPct Decimal? @map("applied_manager_profit_pct") @db.Decimal(7,4)
  appliedPlatformStrategyPct Decimal? @map("applied_platform_strategy_pct") @db.Decimal(7,4)
  createdAt DateTime @default(now()) @map("created_at")
@@ -914,4 +925,20 @@ model BotTradeVerifiedCosts {
  verifiedAt DateTime? @map("verified_at")
  createdAt DateTime @default(now()) @map("created_at")
  @@map("bot_trade_verified_costs")
+}
+
+/** Isolated demo-only binding. No manager/admin writer or investor funding authority. */
+model BotKalshiDemoBinding {
+ strategyId String @id @map("strategy_id") @db.VarChar(64)
+ strategy Strategy @relation(fields:[strategyId],references:[id],onDelete:Restrict)
+ subaccount Int @unique
+ apiKeyIdHash String @map("api_key_id_hash") @db.Char(64)
+ eventTag String @map("event_tag") @db.VarChar(120)
+ marketTicker String @map("market_ticker") @db.VarChar(180)
+ marketClosesAt DateTime @map("market_closes_at")
+ collateralUsdMicros BigInt @map("collateral_usd_micros")
+ maxOrderUsdMicros BigInt @map("max_order_usd_micros")
+ feeReservePerContractUsdMicros BigInt @map("fee_reserve_per_contract_usd_micros")
+ verifiedAt DateTime @map("verified_at")
+ @@map("bot_kalshi_demo_bindings")
 }

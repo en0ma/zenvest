@@ -44,7 +44,8 @@ Requires all three authentication headers and an `Idempotency-Key`. Body:
   "order_type": "buy",
   "trade_size": 5,
   "event_id": "KXBTC15M-EXAMPLE",
-  "side": "up"
+  "side": "up",
+  "limit_price": "0.5600"
 }
 ```
 
@@ -99,3 +100,16 @@ UTC monthly cycle: monthly realized gains and losses offset **within** each repo
 `GET /api/bot-manager/accounting/monthly?strategy_id=<id>&month=YYYY-MM` is session-authenticated and owner-scoped. It returns OPEN_PERIOD, PENDING_TRADE_SETTLEMENT, NO_VERIFIED_TRADES, PENDING_VERIFIED_COST_EVIDENCE, RECONCILIATION_INCONSISTENT or CALCULATED_AWAITING_CUSTODY_RECONCILIATION. The final state is an **unpaid, nonbinding illustration**, even if a strategy has wallet identifiers or verification timestamps. All responses set `payable:false` and `manager_earnings_usdc_micros:"0"`; there is no payment mutation or liability creation. The legacy `bot_strategy_revenue_accounting` table remains for historical migration compatibility but its old per-trade scenario writer is bypassed and its contents are no longer shown as the approved policy.
 
 The verified bot trade P&L worker is fail-closed: it does **not** post the legacy K_BANK performance fee or adjust investor equity until independently verified costs, custody reconciliation and the new ledger posting/reserve mechanism exist. Ordinary non-bot strategies retain the pre-existing P&L engine. The accounting endpoint cannot certify fee evidence or pay a manager. Provider cost attestation, authenticated cash custody reconciliation, reserve/liability posting, and monthly payout issuance remain explicit release blockers. **Do not merge/deploy/run production migrations without permission.**
+
+
+## December 29: synchronous demo execution boundary (draft)
+
+The live-intent endpoint now accepts optional `limit_price`, a decimal string on the selected outcome's USD scale (0.0001–0.9999, up to four decimal places). Legacy unpriced requests remain intake-only with `LIMIT_PRICE_REQUIRED_FOR_EXECUTION`. A price is required for submission; equivalent normalized price strings deduplicate. Never reuse a request key with changed details. No-price historic intents cannot be upgraded into orders using the same key.
+
+The server loads only `KALSHI_API_KEY_ID` and `KALSHI_PRIVATE_KEY_PATH`. On Vercel put actual PEM key content in the latter secret (multiline or escaped newlines); a local filesystem path is accepted for local development. Do not commit the key. The parsed signing key/client is reused for the same active credential and subaccount. File-backed key rotation requires a process restart. The application selects the environment; the bot cannot select a host, credentials or subaccount.
+
+**Production remains hard-disabled even with credentials configured.** For the synchronous path, a trusted, isolated demo binding must already identify the credential fingerprint, positive subaccount, exact verified market ticker and event tag, unexpired closing time, verified demo USD collateral, per-order cap and fee reserve. The binding must be verified within five minutes. There is no admin/manager or provider writer yet; disposable CI provisions test-only rows. The strategy must be TRADING and have existing verification markers, zero funded investor equity, no pending capital transfers or unsettled live trades. An isolated demo binding/history prevents investor allocation and normal live promotion. This is not the virtual sandbox or live investor trading.
+
+A successful demo request claims and holds collateral under the strategy lock, commits a unique client order ID, calls the Kalshi demo endpoint immediately in the HTTP request, and stores the provider response. No job queue, no per-trade market lookup on the execution path (the trusted binding pins the ticker), and no retry after a possibly submitted order. The order response is labeled `environment: DEMO`, `executed: false` (no live execution), `demo_executed` when acknowledged with fills, and `demo_order` with the actual fixed-point acknowledgement fields. A durable `SUBMITTING` or `REVIEW` status blocks a new submission until independently reconciled; repeating the same idempotency key returns the existing intent/receipt even during shutdown. Missing evidence or unexpected remaining quantity is REVIEW. A positively acknowledged zero-fill IOC releases its demo-only hold; filled/uncertain holds are never recycled into spendable capital yet. Demo execution never creates StrategyTrade, investor exposure, treasury movement or payable P&L.
+
+Outstanding: authenticated demo binding provisioning and smoke testing, real venue account/collateral and custody binding, production release gate, independent order/fill/settlement reconciliation, live exposure and financial ledger posting. No production trading, migration or deployment is authorized.

@@ -1,5 +1,6 @@
 // Server-side transport only. No bot logic, database writes or automatic retries.
-import { constants, createPrivateKey, sign, type KeyObject } from "node:crypto";
+import { constants, createHash, createPrivateKey, sign, type KeyObject } from "node:crypto";
+import { readFileSync } from "node:fs";
 
 const API_ROOT = "/trade-api/v2";
 const HOSTS = {
@@ -243,4 +244,29 @@ export class KalshiTradeClient {
     }
     return order;
   }
+}
+
+/** Server-only lazy factory. Vercel receives PEM content in the historical
+ * KALSHI_PRIVATE_KEY_PATH secret; local development may use a filesystem path.
+ * The environment is chosen by trusted application code, never by a bot. */
+type KalshiEnv = Partial<Record<"KALSHI_API_KEY_ID" | "KALSHI_PRIVATE_KEY_PATH" | "VERCEL",string>>;
+export function kalshiCredentialFingerprint(env: KalshiEnv = process.env): string | null {
+ const id = env.KALSHI_API_KEY_ID;
+ return id && /^[A-Za-z0-9_-]{1,128}$/.test(id) ? createHash("sha256").update(id).digest("hex") : null;
+}
+let cached: {fingerprint:string; source:string; environment:ClientConfig["environment"]; subaccount:number|undefined; client:KalshiTradeClient} | undefined;
+export function getKalshiTradeClient(environment:ClientConfig["environment"], subaccount?:number, env:KalshiEnv=process.env):KalshiTradeClient {
+ const fingerprint=kalshiCredentialFingerprint(env);
+ const source=env.KALSHI_PRIVATE_KEY_PATH;
+ if(!fingerprint||!source)throw Error("Kalshi credentials are not configured");
+ if(cached?.fingerprint===fingerprint&&cached.source===source&&cached.environment===environment&&cached.subaccount===subaccount)return cached.client;
+ let privateKeyPem:string;
+ try{
+  privateKeyPem=source.trim().startsWith("-----BEGIN ") ? source.replace(/\\n/g,"\n") :
+   env.VERCEL==="1" ? "" : readFileSync(source,"utf8");
+ }catch{throw Error("Kalshi private key is unavailable");}
+ if(!privateKeyPem)throw Error("Vercel Kalshi private key must contain PEM content");
+ const client=new KalshiTradeClient({environment,apiKeyId:env.KALSHI_API_KEY_ID!,privateKeyPem,subaccount});
+ cached={fingerprint,source,environment,subaccount,client};
+ return client;
 }

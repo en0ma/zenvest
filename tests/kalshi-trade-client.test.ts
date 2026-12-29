@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { constants, generateKeyPairSync, verify } from "node:crypto";
-import { buildKalshiOrderPayload, KalshiRequestError, KalshiTradeClient, signKalshiRequest, type KalshiOrderInput } from "../src/lib/kalshi-trade-client.ts";
+import { buildKalshiOrderPayload, KalshiRequestError, KalshiTradeClient, signKalshiRequest, getKalshiTradeClient, kalshiCredentialFingerprint, type KalshiOrderInput } from "../src/lib/kalshi-trade-client.ts";
 
 const ed = generateKeyPairSync("ed25519");
 const rsa = generateKeyPairSync("rsa", { modulusLength: 2048 });
@@ -141,4 +141,16 @@ test("market and order reads use authenticated read host, validate identities an
   await assert.rejects(rejecting.getMarket(base.ticker), (e: unknown) =>
     e instanceof KalshiRequestError && e.status === 401 && !e.outcomeUnknown);
   assert.equal(denied, 1);
+});
+
+test("lazy credential factory accepts PEM/escaped PEM without any external request",()=>{
+ const env={KALSHI_API_KEY_ID:"demo-id",KALSHI_PRIVATE_KEY_PATH:pem,VERCEL:"1"};
+ const first=getKalshiTradeClient("demo",1,env);
+ assert.equal(first,getKalshiTradeClient("demo",1,env));
+ assert.notEqual(first,getKalshiTradeClient("demo",2,env));
+ assert.ok(getKalshiTradeClient("demo",2,{...env,KALSHI_PRIVATE_KEY_PATH:pem.replace(/\n/g,"\\n")}));
+ assert.equal(kalshiCredentialFingerprint({}),null);
+ assert.throws(()=>getKalshiTradeClient("demo",1,{}));
+ assert.throws(()=>getKalshiTradeClient("demo",1,{...env,KALSHI_PRIVATE_KEY_PATH:"/tmp/secret.pem"}));
+ assert.throws(()=>getKalshiTradeClient("demo",1,{...env,VERCEL:undefined,KALSHI_PRIVATE_KEY_PATH:"/nonexistent-private-key.pem"}));
 });
