@@ -40,7 +40,7 @@ export async function POST(request:Request,{params}:Context){
    await tx.$queryRaw`SELECT id FROM "strategies" WHERE id = ${strategyId} FOR UPDATE`;
    const bot=await tx.bot.findFirst({where:{ownerId:access.ownerId,strategyId},select:{id:true}});
    const key=await tx.botApiKey.findFirst({where:{id:access.keyId,ownerId:access.ownerId,revokedAt:null,
-    owner:{isActive:true,emailVerifiedAt:{not:null},roles:{some:{role:{key:"bot"}}},twoFactor:{is:{verifiedAt:{not:null}}}}}});
+    owner:{isActive:true,emailVerifiedAt:{not:null},roles:{some:{role:{key:"bot"}}},twoFactor:{isNot:null}}}});
    if(!bot||!key)return "UNAUTHORIZED" as const;
    const s=await tx.strategy.findUnique({where:{id:strategyId},include:{botKalshiDemoBinding:true}});
    if(!s||s.publicKey!==request.headers.get("x-zenvest-strategy-pubkey"))return "UNAUTHORIZED" as const;
@@ -110,6 +110,7 @@ export async function POST(request:Request,{params}:Context){
  }catch(error){
   if(error instanceof Prisma.PrismaClientKnownRequestError&&["P2034","P2002"].includes(error.code))
    return Response.json({error:"Concurrent intent; inspect or retry with same Idempotency-Key only"},{status:409,headers:access.headers});
+  console.error(JSON.stringify({component:"bot-kalshi-trade",errorType:error instanceof Error?error.name:"unknown",code:error instanceof Prisma.PrismaClientKnownRequestError?error.code:undefined}));
   return Response.json({error:"Trade request unavailable; inspect or retry with same Idempotency-Key only"},{status:503,headers:access.headers});
  }
 }
