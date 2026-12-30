@@ -154,3 +154,93 @@ test("lazy credential factory accepts PEM/escaped PEM without any external reque
  assert.throws(()=>getKalshiTradeClient("demo",1,{...env,KALSHI_PRIVATE_KEY_PATH:"/tmp/secret.pem"}));
  assert.throws(()=>getKalshiTradeClient("demo",1,{...env,VERCEL:undefined,KALSHI_PRIVATE_KEY_PATH:"/nonexistent-private-key.pem"}));
 });
+
+test("shared primary balance is exact USD micros, never aggregate subaccount breakdown or legacy cents", async () => {
+  const client = new KalshiTradeClient({ ...cfg, environment: "production" }, async (url, init) => {
+    assert.equal(url, "https://external-api-read.kalshi.com/trade-api/v2/portfolio/balance?subaccount=0");
+    assert.equal(init?.method, "GET");
+    assert.ok(verify(null, Buffer.from(timestamp + "GET/trade-api/v2/portfolio/balance"), ed.publicKey,
+      Buffer.from(new Headers(init?.headers).get("KALSHI-ACCESS-SIGNATURE")!, "base64")));
+    return Response.json({ balance: 999999, balance_dollars: "123.4567",
+      portfolio_value_dollars: "175.0001", updated_ts: 1780000000,
+      balance_breakdown: [{ balance: "999999.00" }] });
+  }, () => timestamp);
+  assert.deepEqual(await client.getBalance(), {
+    subaccount: 0, availableUsdMicros: 123456700n, portfolioValueUsdMicros: 175000100n,
+    providerUpdatedTimestamp: 1780000000, observedAtMs: timestamp,
+  });
+  for (const row of [
+    { balance: 100, portfolio_value_dollars: "1.00", updated_ts: 1 },
+    { balance_dollars: "-1.00", portfolio_value_dollars: "1.00", updated_ts: 1 },
+    { balance_dollars: "1.00001", portfolio_value_dollars: "1.00", updated_ts: 1 },
+    { balance_dollars: "1.00", portfolio_value_dollars: "1.00", updated_ts: "1" },
+  ]) {
+    const bad = new KalshiTradeClient(cfg, async () => Response.json(row));
+    await assert.rejects(bad.getBalance());
+  }
+});
+
+test("portfolio evidence uses explicit primary scope, bounded pagination and signed read requests", async () => {
+  const paths: string[] = [];
+  const client = new KalshiTradeClient(cfg, async (url, init) => {
+    const u = new URL(String(url));
+    paths.push(u.pathname);
+    assert.equal(u.origin, "https://external-api-read.demo.kalshi.co");
+    assert.equal(init?.method, "GET");
+    assert.equal(new Headers(init?.headers).get("KALSHI-ACCESS-KEY"), cfg.apiKeyId);
+    assert.equal(u.searchParams.get("limit"), "10");
+    assert.equal(u.searchParams.get("cursor"), "next+/=x");
+    const endpoint = u.pathname.split("/").at(-1);
+    switch (endpoint) {
+      case "orders":
+        assert.equal(u.searchParams.get("subaccount"), "0");
+        return Response.json({ orders: [{ order_id: "order-1", ticker: base.ticker, subaccount_number: 0 }], cursor: "" });
+      case "fills":
+        assert.equal(u.searchParams.get("order_id"), "order-1");
+        assert.equal(u.searchParams.get("subaccount"), "0");
+        return Response.json({ fills: [{ fill_id: "fill-1", order_id: "order-1", ticker: base.ticker, subaccount_number: 0 }], cursor: "" });
+      case "positions":
+        assert.equal(u.searchParams.get("subaccount"), "0");
+        return Response.json({ market_positions: [{ ticker: base.ticker }], event_positions: [], cursor: "" });
+      case "settlements":
+        assert.equal(u.searchParams.get("subaccount"), "0");
+        return Response.json({ settlements: [{ ticker: base.ticker }], cursor: "" });
+      case "deposits":
+      case "withdrawals":
+        assert.equal(u.searchParams.has("subaccount"), false);
+        return Response.json({ [endpoint]: [{ id: "receipt-1" }], cursor: "another" });
+      default: throw Error("Unexpected endpoint");
+    }
+  });
+  const options = { ticker: base.ticker, cursor: "next+/=x", limit: 10 };
+  assert.equal((await client.getOrders(options)).records[0].order_id, "order-1");
+  assert.equal((await client.getFills({ ...options, orderId: "order-1" })).records[0].fill_id, "fill-1");
+  assert.equal((await client.getPositions(options)).marketPositions[0].ticker, base.ticker);
+  assert.equal((await client.getSettlements(options)).records[0].ticker, base.ticker);
+  assert.equal((await client.getDeposits(options)).cursor, "another");
+  assert.equal((await client.getWithdrawals(options)).records[0].id, "receipt-1");
+  assert.equal(paths.length, 6);
+  for (const options of [{ limit: 0 }, { limit: 1001 }, { cursor: "x".repeat(4097) }, { ticker: "../other" }]) {
+    await assert.rejects(client.getOrders(options));
+  }
+  await assert.rejects(client.getDeposits({ limit: 501 }));
+  await assert.rejects(client.getFills({ orderId: "../bad" }));
+  assert.equal(paths.length, 6);
+});
+
+test("portfolio evidence rejects cross-account, cross-market, malformed and mismatched order records", async () => {
+  const make = (row: unknown) => new KalshiTradeClient(cfg, async () => Response.json(row));
+  const row = { order_id: "order-1", ticker: base.ticker, subaccount_number: 0 };
+  for (const orders of [[{ ...row, subaccount_number: 1 }], [{ ...row, ticker: "other" }],
+    [{ ...row, order_id: "" }], [{ ...row, ticker: undefined }], [null], null]) {
+    await assert.rejects(make({ orders, cursor: "" }).getOrders({ ticker: base.ticker }));
+  }
+  await assert.rejects(make({ orders: [row], cursor: null }).getOrders());
+  await assert.rejects(make({ fills: [{ ...row, fill_id: "" }], cursor: "" }).getFills());
+  await assert.rejects(make({ fills: [{ ...row, fill_id: "fill-1" }], cursor: "" }).getFills({ orderId: "other" }));
+  await assert.rejects(make({ market_positions: [{ ticker: "other" }], event_positions: [], cursor: "" })
+    .getPositions({ ticker: base.ticker }));
+  await assert.rejects(make({ settlements: [{ ticker: null }], cursor: "" }).getSettlements());
+  await assert.rejects(make({ deposits: [{ id: "" }], cursor: "" }).getDeposits());
+  await assert.rejects(make({ order: { ...row, subaccount_number: 1 } }).getOrder("order-1"));
+});

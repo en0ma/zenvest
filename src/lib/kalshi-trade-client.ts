@@ -36,6 +36,53 @@ export type KalshiOrderReceipt = {
   timestampMs: number;
 };
 
+/** Account-wide USD cash is not a strategy allocation or a USDC receipt. */
+export type KalshiBalance = {
+  subaccount: number;
+  availableUsdMicros: bigint;
+  portfolioValueUsdMicros: bigint;
+  providerUpdatedTimestamp: number;
+  observedAtMs: number;
+};
+
+export type KalshiPageOptions = { limit?: number; cursor?: string };
+export type KalshiMarketPageOptions = KalshiPageOptions & { ticker?: string };
+export type KalshiEvidencePage = { records: Record<string, unknown>[]; cursor: string };
+
+function pageQuery(options: KalshiPageOptions, max: number): URLSearchParams {
+  const limit = options.limit ?? 100;
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > max) throw Error("Invalid Kalshi page limit");
+  const query = new URLSearchParams({ limit: String(limit) });
+  if (options.cursor !== undefined) {
+    if (typeof options.cursor !== "string" || options.cursor.length > 4096) throw Error("Invalid Kalshi cursor");
+    if (options.cursor) query.set("cursor", options.cursor);
+  }
+  return query;
+}
+
+function recordList(value: unknown): Record<string, unknown>[] {
+  if (!Array.isArray(value) || value.length > 10000) throw Error("Invalid Kalshi evidence list");
+  return value.map(object);
+}
+
+function pageCursor(value: unknown): string {
+  if (typeof value !== "string" || value.length > 4096) throw Error("Invalid Kalshi response cursor");
+  return value;
+}
+
+function requireRecordId(value: unknown) {
+  if (typeof value !== "string" || !value.trim() || value.length > 180) throw Error("Invalid Kalshi evidence ID");
+}
+
+function marketQuery(options: KalshiMarketPageOptions): URLSearchParams {
+  const query = pageQuery(options, 1000);
+  if (options.ticker !== undefined) {
+    validateTicker(options.ticker);
+    query.set("ticker", options.ticker);
+  }
+  return query;
+}
+
 export class KalshiRequestError extends Error {
   readonly status: number | null;
   readonly outcomeUnknown: boolean;
@@ -239,10 +286,98 @@ export class KalshiTradeClient {
     if (typeof orderId !== "string" || !/^[A-Za-z0-9_-]{1,180}$/.test(orderId)) throw new Error("Invalid Kalshi order ID");
     const response = object(await this.#request("GET", "/portfolio/orders/" + encodeURIComponent(orderId)));
     const order = object(response.order);
-    if (order.order_id !== orderId || (this.#subaccount !== undefined && order.subaccount_number !== this.#subaccount)) {
+    if (order.order_id !== orderId || order.subaccount_number !== (this.#subaccount ?? 0)) {
       throw new Error("Kalshi order identity mismatch");
     }
     return order;
+  }
+
+  /** Use one explicit account scope for cash, positions, fills and orders.
+   * Omitting subaccount on some listing endpoints returns ALL subaccounts. */
+  async getBalance(): Promise<KalshiBalance> {
+    const subaccount = this.#subaccount ?? 0;
+    const row = object(await this.#request("GET", "/portfolio/balance?subaccount=" + subaccount));
+    const updated = row.updated_ts;
+    if (typeof updated !== "number" || !Number.isSafeInteger(updated) || updated < 0) {
+      throw Error("Invalid Kalshi balance timestamp");
+    }
+    return {
+      subaccount,
+      availableUsdMicros: fixedUnits(row.balance_dollars, 4) * 100n,
+      portfolioValueUsdMicros: fixedUnits(row.portfolio_value_dollars, 4) * 100n,
+      providerUpdatedTimestamp: updated,
+      observedAtMs: this.#now(),
+    };
+  }
+
+  async #marketPage(path: string, field: string, query: URLSearchParams, ticker?: string): Promise<KalshiEvidencePage> {
+    query.set("subaccount", String(this.#subaccount ?? 0));
+    const row = object(await this.#request("GET", path + "?" + query.toString()));
+    const records = recordList(row[field]);
+    for (const entry of records) {
+      if (ticker !== undefined && entry.ticker !== ticker) throw Error("Kalshi evidence market mismatch");
+      if (field === "orders" || field === "fills") {
+        requireRecordId(entry.order_id);
+        if (entry.subaccount_number !== (this.#subaccount ?? 0)) throw Error("Kalshi evidence account mismatch");
+      }
+      if (field === "fills") requireRecordId(entry.fill_id);
+      if (typeof entry.ticker !== "string") throw Error("Invalid Kalshi evidence ticker");
+      validateTicker(entry.ticker);
+    }
+    return { records, cursor: pageCursor(row.cursor) };
+  }
+
+  /** Paginated discovery for uncertain client_order_id, never proof of absence. */
+  async getOrders(options: KalshiMarketPageOptions = {}): Promise<KalshiEvidencePage> {
+    return this.#marketPage("/portfolio/orders", "orders", marketQuery(options), options.ticker);
+  }
+
+  async getFills(options: KalshiMarketPageOptions & { orderId?: string } = {}): Promise<KalshiEvidencePage> {
+    const query = marketQuery(options);
+    if (options.orderId !== undefined) {
+      if (!/^[A-Za-z0-9_-]{1,180}$/.test(options.orderId)) throw Error("Invalid Kalshi order ID");
+      query.set("order_id", options.orderId);
+    }
+    const page = await this.#marketPage("/portfolio/fills", "fills", query, options.ticker);
+    if (options.orderId !== undefined && page.records.some(row => row.order_id !== options.orderId)) {
+      throw Error("Kalshi fill order mismatch");
+    }
+    return page;
+  }
+
+  async getPositions(options: KalshiMarketPageOptions = {}): Promise<{
+    marketPositions: Record<string, unknown>[]; eventPositions: Record<string, unknown>[]; cursor: string;
+  }> {
+    const query = marketQuery(options);
+    query.set("subaccount", String(this.#subaccount ?? 0));
+    const row = object(await this.#request("GET", "/portfolio/positions?" + query.toString()));
+    const marketPositions = recordList(row.market_positions);
+    if (options.ticker !== undefined && marketPositions.some(entry => entry.ticker !== options.ticker)) {
+      throw Error("Kalshi position market mismatch");
+    }
+    return { marketPositions, eventPositions: recordList(row.event_positions), cursor: pageCursor(row.cursor) };
+  }
+
+  async getSettlements(options: KalshiMarketPageOptions = {}): Promise<KalshiEvidencePage> {
+    return this.#marketPage("/portfolio/settlements", "settlements", marketQuery(options), options.ticker);
+  }
+
+  /** Account history only: these records do not prove a particular Solana
+   * transaction, destination wallet, strategy or completed custody transfer. */
+  async #cashHistory(field: "deposits" | "withdrawals", options: KalshiPageOptions): Promise<KalshiEvidencePage> {
+    const query = pageQuery(options, 500);
+    const row = object(await this.#request("GET", "/portfolio/" + field + "?" + query.toString()));
+    const records = recordList(row[field]);
+    for (const record of records) requireRecordId(record.id);
+    return { records, cursor: pageCursor(row.cursor) };
+  }
+
+  async getDeposits(options: KalshiPageOptions = {}): Promise<KalshiEvidencePage> {
+    return this.#cashHistory("deposits", options);
+  }
+
+  async getWithdrawals(options: KalshiPageOptions = {}): Promise<KalshiEvidencePage> {
+    return this.#cashHistory("withdrawals", options);
   }
 }
 
